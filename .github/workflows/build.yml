@@ -46,7 +46,7 @@ jobs:
       - name: Build
         run: |
           pyinstaller \
-            --onefile \
+            --onedir \
             --windowed \
             --name "BiliLiveMonitor" \
             --icon "icon.icns" \
@@ -59,12 +59,12 @@ jobs:
             --hidden-import "multidict" \
             --clean \
             --noconfirm \
-            live_monitor_gui.py
+            launcher.py
 
       - name: Package as ZIP
         run: |
           cd dist
-          zip -r BiliLiveMonitor-mac.zip BiliLiveMonitor.app
+          ditto -c -k --sequesterRsrc --keepParent BiliLiveMonitor.app BiliLiveMonitor-mac.zip
 
       - uses: actions/upload-artifact@v4
         with:
@@ -87,7 +87,7 @@ jobs:
       - name: Build
         run: |
           pyinstaller `
-            --onefile `
+            --onedir `
             --windowed `
             --name "BiliLiveMonitor" `
             --icon "icon.ico" `
@@ -100,12 +100,15 @@ jobs:
             --hidden-import "multidict" `
             --clean `
             --noconfirm `
-            live_monitor_gui.py
+            launcher.py
+
+      - name: Package as ZIP
+        run: Compress-Archive -Path dist\BiliLiveMonitor -DestinationPath dist\BiliLiveMonitor-windows.zip
 
       - uses: actions/upload-artifact@v4
         with:
           name: BiliLiveMonitor-windows
-          path: dist/BiliLiveMonitor.exe
+          path: dist/BiliLiveMonitor-windows.zip
 
   release:
     needs: [build-mac, build-windows]
@@ -122,7 +125,8 @@ jobs:
 
       - uses: softprops/action-gh-release@v2
         with:
+          draft: true
           files: |
             dist/BiliLiveMonitor-mac/BiliLiveMonitor-mac.zip
-            dist/BiliLiveMonitor-windows/BiliLiveMonitor.exe
+            dist/BiliLiveMonitor-windows/BiliLiveMonitor-windows.zip
           generate_release_notes: true

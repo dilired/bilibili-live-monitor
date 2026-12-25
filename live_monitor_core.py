@@ -6,6 +6,8 @@ import os
 import random
 import re
 import sys
+import threading
+import time
 from datetime import datetime
 
 # PyInstaller 打包后 SSL 证书需显式指定
@@ -42,8 +44,10 @@ STARTUP_JITTER = 2      # 多房间启动时的随机错峰上限(秒)
 WS_BACKOFF_BASE = 5      # WS 重连初始等待(秒)
 WS_BACKOFF_MAX = 60      # WS 重连最大等待(秒)
 WS_STABLE_AFTER = 30     # 连接稳定运行超过该时长(秒)才重置退避
+WS_CONNECT_TIMEOUT = 45  # 连接/认证长期挂起时主动重建
 HTTP_TIMEOUT = 20        # HTTP 请求硬超时(秒)：aiohttp 的 ClientTimeout 不覆盖 DNS 解析阶段，
                          # 部分设备 DNS/网络异常时请求会无限挂起且不报错，靠这层兜底
+_SESSION_LOCK = threading.Lock()
 
 
 def record_session(output_dir: str, room_id: int, anchor_name: str,
@@ -51,9 +55,9 @@ def record_session(output_dir: str, room_id: int, anchor_name: str,
                    final_watched, max_likes: int, live_start: str = ""):
     """记录一次监控 session 到 sessions.csv（追加模式）"""
     path = os.path.join(output_dir, "sessions_v2.csv")
-    existed = os.path.exists(path)
-    os.makedirs(output_dir, exist_ok=True)
-    try:
+    with _SESSION_LOCK:
+        existed = os.path.exists(path)
+        os.makedirs(output_dir, exist_ok=True)
         with _open_with_retry(path, "a") as f:
             writer = csv.writer(f)
             if not existed:
@@ -61,10 +65,9 @@ def record_session(output_dir: str, room_id: int, anchor_name: str,
                                  "anchor_name", "end_reason",
                                  "final_watched", "max_likes", "live_start"])
             writer.writerow([started_at, ended_at, room_id, anchor_name or '',
-                             end_reason, final_watched or '', max_likes or '',
+                             end_reason, final_watched if final_watched is not None else '',
+                             max_likes if max_likes is not None else '',
                              live_start])
-    except PermissionError:
-        pass
 
 
 def _open_with_retry(path, mode, encoding="utf-8-sig", retries=3, delay=0.5):
@@ -95,6 +98,14 @@ async def get_room_brief(room_id: int) -> tuple:
     live_ts = info.get('room_info', {}).get('live_start_time', 0)
     live_start = datetime.fromtimestamp(live_ts).strftime("%Y-%m-%d %H:%M:%S") if live_ts else ""
     return name, live_start
+
+
+def _validate_room_info(info):
+    """缺少直播状态时无法判断房间是否有效，不应默认当作直播中。"""
+    room_info = info.get("room_info") if isinstance(info, dict) else None
+    if not isinstance(room_info, dict) or room_info.get("live_status") not in (0, 1, 2):
+        raise ValueError("房间信息不完整或直播状态不可用")
+    return info
 
 
 def sanitize_filename(name: str) -> str:
@@ -159,16 +170,19 @@ class LiveMonitor:
         self.credential = credential
         self.anchor_name = ''       # 主播名，启动后获取
         self.live_start_time = ''   # 开播时间（格式化字符串）
+        self.live_end_time = ''     # 首次观测到下播的时间，而不是监控停止时间
         self._running = False
+        self._stop_requested = threading.Event()
         self._last_watched = None
         self._last_likes = None
         self._last_audience = 0
-        self._max_audience = 0
+        self._max_audience = None
         self._max_likes = 0
         self._ws_watched = None      # WS 修正: {"num": int, "text_large": str, "text_small": str}
-        self._ws_ready = asyncio.Event()  # WS 首次数据就绪信号
-        self._offline_seconds = 0
-        self._was_live = True
+        self._ws_ready = None       # 在运行监控的事件循环中创建
+        self._offline_since = None
+        self._was_live = None
+        self._ever_live = False
         self._error_count = 0
         self._last_error_time = None
         self._write_fail_count = 0  # 连续写入失败计数
@@ -183,24 +197,34 @@ class LiveMonitor:
         self.on_error = None     # (room_id, error) -> None
         self.on_relive = None    # (room_id) -> None  重新开播
         self.on_name = None      # (room_id, name) -> None  主播名就绪
+        self.on_identify_error = None  # (room_id, error) -> None  首次房间信息获取失败
         self.on_write_blocked = None   # (room_id) -> None  CSV被锁
 
     async def run(self):
         """异步轮询循环（HTTP）+ WebSocket 看过人数修正"""
         debug_log(f"[room {self.room_id}] run() 启动")
+        if self._stop_requested.is_set():
+            return
+        self._ws_ready = asyncio.Event()
         room = live.LiveRoom(room_display_id=self.room_id, credential=self.credential)
         self._running = True
 
         # 多房间同时启动时随机错峰，避免请求同时打到接口
         await asyncio.sleep(random.uniform(0, STARTUP_JITTER))
+        if self._stop_requested.is_set():
+            return
 
         # 首次获取主播名，更新 CSV 文件名
         # 加硬超时: aiohttp 的 ClientTimeout 不覆盖 DNS 解析阶段，部分设备网络异常时
         # get_room_info() 会无限挂起且不抛异常，导致后续流程全部卡死
         try:
             debug_log(f"[room {self.room_id}] 首次 get_room_info 开始")
-            info = await asyncio.wait_for(room.get_room_info(), timeout=HTTP_TIMEOUT)
+            info = _validate_room_info(await asyncio.wait_for(room.get_room_info(), timeout=HTTP_TIMEOUT))
             debug_log(f"[room {self.room_id}] 首次 get_room_info 成功")
+            room_info = info.get('room_info', {})
+            live_ts = room_info.get('live_start_time', 0)
+            if room_info.get('live_status') == 1 and live_ts:
+                self.live_start_time = datetime.fromtimestamp(live_ts).strftime("%Y-%m-%d %H:%M:%S")
             uname = info.get('anchor_info', {}).get('base_info', {}).get('uname', '')
             if uname:
                 self.anchor_name = uname
@@ -211,7 +235,11 @@ class LiveMonitor:
                     self.on_name(self.room_id, uname)
         except Exception as e:
             debug_log(f"[room {self.room_id}] 首次 get_room_info 失败: {e!r}")
+            if self.on_identify_error and not self._stop_requested.is_set():
+                self.on_identify_error(self.room_id, str(e))
 
+        if self._stop_requested.is_set():
+            return
         ensure_csv(self.output)
 
         # 启动 WebSocket 连接（优先获取真实看过人数）
@@ -226,7 +254,7 @@ class LiveMonitor:
         try:
             while self._running:
                 try:
-                    info = await asyncio.wait_for(room.get_room_info(), timeout=HTTP_TIMEOUT)
+                    info = _validate_room_info(await asyncio.wait_for(room.get_room_info(), timeout=HTTP_TIMEOUT))
                 except Exception as e:
                     self._error_count += 1
                     debug_log(f"[room {self.room_id}] 轮询 get_room_info 失败: {e!r}")
@@ -244,6 +272,14 @@ class LiveMonitor:
                         await asyncio.sleep(1)
                     continue
 
+                if self._stop_requested.is_set():
+                    return
+                if not self.anchor_name:
+                    uname = info.get('anchor_info', {}).get('base_info', {}).get('uname', '')
+                    if uname:
+                        self.anchor_name = uname
+                        if self.on_name:
+                            self.on_name(self.room_id, uname)
                 room_info = info.get("room_info", {})
                 live_status = room_info.get("live_status", 1)
                 is_live = (live_status == 1)
@@ -252,37 +288,42 @@ class LiveMonitor:
                 live_ts = room_info.get("live_start_time", 0)
                 if live_ts:
                     self.live_start_time = datetime.fromtimestamp(live_ts).strftime("%Y-%m-%d %H:%M:%S")
-                else:
-                    self.live_start_time = ""
 
-                # 房间观众数（真实在线人数）
+                # B站返回的观众数指标；其口径由上游决定
                 try:
                     audience_count = (info.get('room_rank_info', {})
                                       .get('user_rank_entry', {})
                                       .get('user_contribution_rank_entry', {})
-                                      .get('count', 0))
+                                      .get('count'))
                 except Exception:
-                    audience_count = 0
+                    audience_count = None
 
                 # 下播处理
                 if not is_live:
-                    if self._was_live and self.on_offline:
+                    if self._was_live is not False and self.on_offline:
                         self.on_offline(self.room_id, 0)
-                        self._offline_seconds = 0
-                    self._offline_seconds += self.interval
-                    if self._offline_seconds >= OFFLINE_TIMEOUT:
+                    if self._offline_since is None:
+                        self._offline_since = time.monotonic()
+                        if self._ever_live:
+                            self.live_end_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    if time.monotonic() - self._offline_since >= OFFLINE_TIMEOUT:
                         if self.on_offline_end:
                             self.on_offline_end(self.room_id)
                         return
                 else:
-                    if not self._was_live and self.on_relive:
-                        self.on_relive(self.room_id)
+                    if self._was_live is False and self._ever_live:
+                        if self.on_relive:
+                            self.on_relive(self.room_id)
                         self.buffer.clear()
-                        self._max_audience = 0
+                        self._max_audience = None
                         self._max_likes = 0
+                        self._last_watched = None
+                        self._last_likes = None
                         self._ws_watched = None  # 重开播后重置 WS 缓存
                         self._ws_ready.clear()
-                    self._offline_seconds = 0
+                    self._offline_since = None
+                    self._ever_live = True
+                    self.live_end_time = ''
                 self._was_live = is_live
 
                 popularity = info.get("popularity", {})
@@ -316,6 +357,12 @@ class LiveMonitor:
                             self.on_write_blocked(self.room_id)
                             self._write_blocked_notified = True
 
+                # 峰值与当前采样一起回传，避免界面落后一个采样周期。
+                if is_live and isinstance(audience_count, (int, float)) and (
+                    self._max_audience is None or audience_count > self._max_audience
+                ):
+                    self._max_audience = audience_count
+
                 # 数据回调
                 data = {
                     "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -325,8 +372,10 @@ class LiveMonitor:
                     "watched_text": watched_text,
                     "likes": total_likes,
                     "audience_count": audience_count,
+                    "audience_peak": self._max_audience,
                     "is_live": is_live,
                     "live_start_time": self.live_start_time,
+                    "watched_source": "websocket" if self._ws_watched else "http",
                 }
                 if self.on_data:
                     self.on_data(self.room_id, data)
@@ -334,22 +383,26 @@ class LiveMonitor:
                 self.buffer.append(data)
 
                 # 变化检测
-                if self._last_watched is not None and watched_num != self._last_watched:
+                if is_live and isinstance(watched_num, (int, float)) and self._last_watched is not None and watched_num != self._last_watched:
                     if self.on_change:
                         self.on_change(self.room_id, "watched", self._last_watched,
                                        watched_num, watched_num - self._last_watched)
-                if self._last_likes is not None and total_likes != self._last_likes:
+                if is_live and isinstance(total_likes, (int, float)) and self._last_likes is not None and total_likes != self._last_likes:
                     if self.on_change:
                         self.on_change(self.room_id, "likes", self._last_likes,
                                        total_likes, total_likes - self._last_likes)
 
-                self._last_watched = watched_num
-                self._last_likes = total_likes
-                self._last_audience = audience_count
-                if audience_count and audience_count > self._max_audience:
-                    self._max_audience = audience_count
-                if total_likes and total_likes > self._max_likes:
-                    self._max_likes = total_likes
+                # 下播后接口可能清零；最终值只使用直播期间最后一次有效采样。
+                if is_live:
+                    if isinstance(watched_num, (int, float)) and not (
+                        watched_num == 0 and self._last_watched not in (None, 0)
+                    ):
+                        self._last_watched = watched_num
+                    if isinstance(total_likes, (int, float)):
+                        self._last_likes = total_likes
+                    self._last_audience = audience_count
+                    if isinstance(total_likes, (int, float)) and total_likes > self._max_likes:
+                        self._max_likes = total_likes
 
                 # 可中断的 sleep
                 for _ in range(self.interval):
@@ -368,22 +421,60 @@ class LiveMonitor:
         backoff = WS_BACKOFF_BASE
         while self._running:
             dm = None
+            connect_task = None
             connected_at = None
             try:
                 dm = live.LiveDanmaku(
                     room_display_id=self.room_id,
                     credential=self.credential,
                 )
+                reconnect_detected = asyncio.Event()
+                verified_once = False
+
+                def on_verified(_event):
+                    nonlocal verified_once
+                    # 库可能在一次 connect() 调用内部重连；新连接必须重新等待数据。
+                    self._on_ws_disconnect()
+                    if verified_once:
+                        reconnect_detected.set()
+                    verified_once = True
+
                 dm.add_event_listener("WATCHED_CHANGE", self._on_ws_watched)
+                dm.add_event_listener("VERIFICATION_SUCCESSFUL", on_verified)
+                dm.add_event_listener("TIMEOUT", self._on_ws_disconnect)
+                dm.add_event_listener("DISCONNECT", self._on_ws_disconnect)
                 connected_at = datetime.now()
-                await dm.connect()
+                connect_task = asyncio.create_task(dm.connect())
+                established = False
+                while self._running and not connect_task.done():
+                    await asyncio.wait({connect_task}, timeout=0.5)
+                    status = dm.get_status()
+                    if reconnect_detected.is_set():
+                        raise ConnectionError("连接已中断，正在重新建立")
+                    if status == dm.STATUS_ESTABLISHED:
+                        established = True
+                    elif status in (dm.STATUS_CLOSED, dm.STATUS_ERROR) or (
+                        not established and (datetime.now() - connected_at).total_seconds() > WS_CONNECT_TIMEOUT
+                    ):
+                        raise ConnectionError("连接中断或建立连接超时")
+                if connect_task.done():
+                    await connect_task
             except Exception as e:
                 if self._running and self.on_error:
                     self.on_error(self.room_id, f"WebSocket: {e}")
             finally:
+                # 连接断开后旧数据不能一直覆盖后续 HTTP 采样。
+                self._ws_watched = None
+                self._ws_ready.clear()
+                if connect_task is not None and not connect_task.done():
+                    connect_task.cancel()
+                    try:
+                        await connect_task
+                    except asyncio.CancelledError:
+                        pass
                 if dm is not None:
                     try:
-                        await dm.disconnect()
+                        await asyncio.wait_for(dm.disconnect(), timeout=5)
                     except Exception:
                         pass
             if not self._running:
@@ -394,8 +485,15 @@ class LiveMonitor:
                 backoff = WS_BACKOFF_BASE
 
             wait = backoff + random.uniform(0, backoff * 0.3)
+            if self.on_error:
+                self.on_error(self.room_id, f"WebSocket 已断开，{wait:.0f} 秒后重连")
             await asyncio.sleep(wait)
             backoff = min(backoff * 2, WS_BACKOFF_MAX)
+
+    def _on_ws_disconnect(self, _event=None):
+        self._ws_watched = None
+        if self._ws_ready is not None:
+            self._ws_ready.clear()
 
     def _on_ws_watched(self, callback_info):
         """WS WATCHED_CHANGE 回调：更新真实看过人数"""
@@ -407,7 +505,14 @@ class LiveMonitor:
                 "text_large": inner_data.get("text_large", ""),
                 "text_small": inner_data.get("text_small", ""),
             }
-            self._ws_ready.set()
+            if self._ws_ready is not None:
+                self._ws_ready.set()
+            # 事件可能发生在两次 HTTP 轮询之间，也应保留直播中的最新有效读数。
+            if self._was_live is True and isinstance(num, (int, float)) and not (
+                num == 0 and self._last_watched not in (None, 0)
+            ):
+                self._last_watched = num
 
     def stop(self):
+        self._stop_requested.set()
         self._running = False
